@@ -234,6 +234,149 @@ type ImportMarkdownZipOptions = {
   extensions: ExtensionType[];
 };
 
+type PrepareMarkdownFileOptions = {
+  filename: string;
+  markdown: string;
+};
+
+type PreparedMarkdownFile = {
+  content: string;
+  meta: ParsedFrontmatterMeta;
+  preferredTitle: string;
+};
+
+type ImportMarkdownZipInternalOptions = ImportMarkdownZipOptions & {
+  normalizeFolderName?: (folderName: string) => string;
+  prepareMarkdownFile?: (
+    options: PrepareMarkdownFileOptions
+  ) => PreparedMarkdownFile;
+  recursiveZip?: boolean;
+};
+
+export type MarkdownZipFolderHierarchy = {
+  name: string;
+  path: string;
+  children: Map<string, MarkdownZipFolderHierarchy>;
+  pageId?: string;
+  parentPath?: string;
+};
+
+export type ImportMarkdownZipResult = {
+  docIds: string[];
+  folderHierarchy?: MarkdownZipFolderHierarchy;
+};
+
+function buildMarkdownZipFolderHierarchy(
+  pagePaths: Array<{ path: string; pageId: string }>,
+  normalizeFolderName?: (folderName: string) => string
+): MarkdownZipFolderHierarchy {
+  const root: MarkdownZipFolderHierarchy = {
+    name: '',
+    path: '',
+    children: new Map(),
+  };
+
+  for (const { path, pageId } of pagePaths) {
+    const parts = path.split('/').filter(part => part.length > 0);
+    const fileName = parts.pop() ?? '';
+    if (!fileName.endsWith('.md')) {
+      continue;
+    }
+
+    let current = root;
+    let currentPath = '';
+    for (const folderName of parts) {
+      currentPath = currentPath ? `${currentPath}/${folderName}` : folderName;
+      const folderKey = `folder:${currentPath}`;
+      if (!current.children.has(folderKey)) {
+        current.children.set(folderKey, {
+          name: normalizeFolderName?.(folderName) ?? folderName,
+          path: currentPath,
+          parentPath: current.path || undefined,
+          children: new Map(),
+        });
+      }
+      current = current.children.get(folderKey)!;
+    }
+
+    current.children.set(`page:${path}`, {
+      name: fileName.replace(/\.md$/, ''),
+      path,
+      parentPath: current.path || undefined,
+      children: new Map(),
+      pageId,
+    });
+  }
+
+  return root;
+}
+
+function getFileNameWithoutExtension(filename: string) {
+  return filename.replace(/\.[^/.]+$/, '');
+}
+
+function stripNotionHash(name: string) {
+  return name
+    .replace(
+      /\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      ''
+    )
+    .replace(/\s+[0-9a-f]{32}$/i, '');
+}
+
+function parseNotionMarkdownTitle(markdown: string):
+  | {
+      title: string;
+      content: string;
+    }
+  | undefined {
+  const match = markdown.match(/^\uFEFF?#(?!#)\s+(.+?)\s*(?:\r?\n|$)/);
+  if (!match) {
+    return;
+  }
+
+  const title = match?.[1]?.trim();
+  if (!title) {
+    return;
+  }
+
+  return {
+    title,
+    content: markdown.slice(match[0].length),
+  };
+}
+
+function prepareDefaultMarkdownFile({
+  filename,
+  markdown,
+}: PrepareMarkdownFileOptions): PreparedMarkdownFile {
+  const fileNameWithoutExt = getFileNameWithoutExtension(filename);
+  const { content, meta } = parseFrontmatter(markdown);
+  return {
+    content,
+    meta,
+    preferredTitle: meta.title ?? fileNameWithoutExt,
+  };
+}
+
+function prepareNotionMarkdownFile({
+  filename,
+  markdown,
+}: PrepareMarkdownFileOptions): PreparedMarkdownFile {
+  const notionTitle = parseNotionMarkdownTitle(markdown);
+  const { content, meta } = parseFrontmatter(notionTitle?.content ?? markdown);
+  const fallbackTitle = stripNotionHash(getFileNameWithoutExtension(filename));
+
+  return {
+    content,
+    meta: {
+      ...meta,
+      title: notionTitle?.title ?? fallbackTitle,
+    },
+    preferredTitle: notionTitle?.title ?? fallbackTitle,
+  };
+}
+
 /**
  * Filters hidden/system entries that should never participate in imports.
  */
@@ -460,57 +603,95 @@ async function importMarkdownToDoc({
  * @param options.collection The target doc collection
  * @param options.schema The schema of the target doc collection
  * @param options.imported The zip file as a Blob
- * @returns A Promise that resolves to an array of IDs of the newly created docs
+ * @returns A Promise that resolves to the imported doc IDs and folder hierarchy
  */
 async function importMarkdownZip({
   collection,
   schema,
   imported,
   extensions,
-}: ImportMarkdownZipOptions) {
-  const provider = getProvider(extensions);
-  const unzip = new Unzip();
-  await unzip.load(imported);
+}: ImportMarkdownZipOptions): Promise<ImportMarkdownZipResult> {
+  return importMarkdownZipInternal({
+    collection,
+    schema,
+    imported,
+    extensions,
+  });
+}
 
+async function importNotionMarkdownZip({
+  collection,
+  schema,
+  imported,
+  extensions,
+}: ImportMarkdownZipOptions): Promise<ImportMarkdownZipResult> {
+  return importMarkdownZipInternal({
+    collection,
+    schema,
+    imported,
+    extensions,
+    normalizeFolderName: stripNotionHash,
+    prepareMarkdownFile: prepareNotionMarkdownFile,
+    recursiveZip: true,
+  });
+}
+
+async function importMarkdownZipInternal({
+  collection,
+  schema,
+  imported,
+  extensions,
+  normalizeFolderName,
+  prepareMarkdownFile = prepareDefaultMarkdownFile,
+  recursiveZip = false,
+}: ImportMarkdownZipInternalOptions): Promise<ImportMarkdownZipResult> {
+  const provider = getProvider(extensions);
   const docIds: string[] = [];
+  const pagePathsWithIds: Array<{ path: string; pageId: string }> = [];
   const pendingAssets: AssetMap = new Map();
   const pendingPathBlobIdMap: PathBlobIdMap = new Map();
   const markdownBlobs: ImportedFileEntry[] = [];
 
-  // Iterate over all files in the zip
-  for (const { path, content: blob } of unzip) {
-    // Skip the files that are not markdown files
-    if (isSystemImportPath(path)) {
-      continue;
-    }
+  async function collectZipEntries(zipBlob: Blob) {
+    const unzip = new Unzip();
+    await unzip.load(zipBlob);
 
-    // Get the file name
-    const fileName = path.split('/').pop() ?? '';
-    // If the file is a markdown file, store it to markdownBlobs
-    if (fileName.endsWith('.md')) {
-      markdownBlobs.push({
-        filename: fileName,
-        contentBlob: blob,
-        fullPath: path,
-      });
-    } else {
-      await stageImportedAsset({
-        pendingAssets,
-        pendingPathBlobIdMap,
-        path,
-        content: blob,
-        fileName,
-      });
+    for (const { path, content: blob } of unzip) {
+      if (isSystemImportPath(path)) {
+        continue;
+      }
+
+      const fileName = path.split('/').pop() ?? '';
+      if (fileName.endsWith('.md')) {
+        markdownBlobs.push({
+          filename: fileName,
+          contentBlob: blob,
+          fullPath: path,
+        });
+      } else if (recursiveZip && fileName.endsWith('.zip')) {
+        await collectZipEntries(blob);
+      } else {
+        await stageImportedAsset({
+          pendingAssets,
+          pendingPathBlobIdMap,
+          path,
+          content: blob,
+          fileName,
+        });
+      }
     }
   }
+
+  await collectZipEntries(imported);
 
   await Promise.all(
     markdownBlobs.map(async markdownFile => {
       const { filename, contentBlob, fullPath } = markdownFile;
-      const fileNameWithoutExt = filename.replace(/\.[^/.]+$/, '');
       const markdown = await contentBlob.text();
-      const { content, meta } = parseFrontmatter(markdown);
-      const preferredTitle = meta.title ?? fileNameWithoutExt;
+      const { content, meta, preferredTitle } = prepareMarkdownFile({
+        filename,
+        markdown,
+      });
       const job = createMarkdownImportJob({
         collection,
         schema,
@@ -527,10 +708,17 @@ async function importMarkdownZip({
       if (doc) {
         applyMetaPatch(collection, doc.id, meta);
         docIds.push(doc.id);
+        pagePathsWithIds.push({ path: fullPath, pageId: doc.id });
       }
     })
   );
-  return docIds;
+
+  return {
+    docIds,
+    folderHierarchy: pagePathsWithIds.length
+      ? buildMarkdownZipFolderHierarchy(pagePathsWithIds, normalizeFolderName)
+      : undefined,
+  };
 }
 
 export const MarkdownTransformer = {
@@ -538,4 +726,5 @@ export const MarkdownTransformer = {
   importMarkdownToBlock,
   importMarkdownToDoc,
   importMarkdownZip,
+  importNotionMarkdownZip,
 };

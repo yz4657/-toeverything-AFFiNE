@@ -188,10 +188,34 @@ function createFolderStructure(
   return { folderId: rootFolderId, docLinks };
 }
 
+function createFoldersAndLinksFromHierarchy(
+  organizeService: OrganizeService,
+  hierarchy: FolderHierarchy,
+  explorerIconService?: ExplorerIconService
+) {
+  const { folderId, docLinks } = createFolderStructure(
+    organizeService,
+    hierarchy,
+    null,
+    explorerIconService
+  );
+
+  for (const { folderId, docId } of docLinks) {
+    const folder = organizeService.folderTree.folderNode$(folderId).value;
+    if (folder) {
+      const index = folder.indexAt('after');
+      folder.createLink('doc', docId, index);
+    }
+  }
+
+  return folderId || undefined;
+}
+
 type ImportType =
   | 'markdown'
   | 'markdownZip'
   | 'notion'
+  | 'notionMarkdown'
   | 'obsidian'
   | 'snapshot'
   | 'html'
@@ -276,6 +300,17 @@ const importOptions = [
     suffixTooltip: 'com.affine.import.notion.tooltip',
     testId: 'editor-option-menu-import-notion',
     type: 'notion' as ImportType,
+  },
+  {
+    key: 'notionMarkdown',
+    label: 'com.affine.import.notion-markdown',
+    prefixIcon: <NotionIcon color={cssVar('black')} width={20} height={20} />,
+    suffixIcon: (
+      <HelpIcon color={cssVarV2('icon/primary')} width={20} height={20} />
+    ),
+    suffixTooltip: 'com.affine.import.notion-markdown.tooltip',
+    testId: 'editor-option-menu-import-notion-markdown',
+    type: 'notionMarkdown' as ImportType,
   },
   {
     key: 'obsidian',
@@ -365,21 +400,40 @@ const importConfigs: Record<ImportType, ImportConfig> = {
       docCollection,
       files,
       _handleImportAffineFile,
-      _organizeService,
+      organizeService,
       _explorerIconService
     ) => {
       const file = files.length === 1 ? files[0] : null;
       if (!file) {
         throw new Error('Expected a single zip file for markdownZip import');
       }
-      const docIds = await MarkdownTransformer.importMarkdownZip({
-        collection: docCollection,
-        schema: getAFFiNEWorkspaceSchema(),
-        imported: file,
-        extensions: getStoreManager().config.init().value.get('store'),
-      });
+      const { docIds, folderHierarchy } =
+        await MarkdownTransformer.importMarkdownZip({
+          collection: docCollection,
+          schema: getAFFiNEWorkspaceSchema(),
+          imported: file,
+          extensions: getStoreManager().config.init().value.get('store'),
+        });
+
+      let rootFolderId: string | undefined;
+      if (
+        folderHierarchy &&
+        organizeService &&
+        folderHierarchy.children.size > 0
+      ) {
+        try {
+          rootFolderId = createFoldersAndLinksFromHierarchy(
+            organizeService,
+            folderHierarchy
+          );
+        } catch (error) {
+          logger.warn('Failed to create markdown zip folder structure:', error);
+        }
+      }
+
       return {
         docIds,
+        rootFolderId,
       };
     },
   },
@@ -440,23 +494,11 @@ const importConfigs: Record<ImportType, ImportConfig> = {
         folderHierarchy.children.size > 0
       ) {
         try {
-          const { folderId, docLinks } = createFolderStructure(
+          rootFolderId = createFoldersAndLinksFromHierarchy(
             organizeService,
             folderHierarchy,
-            null,
             explorerIconService
           );
-          rootFolderId = folderId || undefined;
-
-          // Create links for all documents to their respective folders
-          for (const { folderId, docId } of docLinks) {
-            const folder =
-              organizeService.folderTree.folderNode$(folderId).value;
-            if (folder) {
-              const index = folder.indexAt('after');
-              folder.createLink('doc', docId, index);
-            }
-          }
         } catch (error) {
           logger.warn('Failed to create folder structure:', error);
           // Continue with import even if folder creation fails
@@ -467,6 +509,52 @@ const importConfigs: Record<ImportType, ImportConfig> = {
         docIds: pageIds,
         entryId,
         isWorkspaceFile,
+        rootFolderId,
+      };
+    },
+  },
+  notionMarkdown: {
+    fileOptions: { acceptType: 'Zip', multiple: false },
+    importFunction: async (
+      docCollection,
+      files,
+      _handleImportAffineFile,
+      organizeService,
+      _explorerIconService
+    ) => {
+      const file = files.length === 1 ? files[0] : null;
+      if (!file) {
+        throw new Error('Expected a single zip file for notionMarkdown import');
+      }
+      const { docIds, folderHierarchy } =
+        await MarkdownTransformer.importNotionMarkdownZip({
+          collection: docCollection,
+          schema: getAFFiNEWorkspaceSchema(),
+          imported: file,
+          extensions: getStoreManager().config.init().value.get('store'),
+        });
+
+      let rootFolderId: string | undefined;
+      if (
+        folderHierarchy &&
+        organizeService &&
+        folderHierarchy.children.size > 0
+      ) {
+        try {
+          rootFolderId = createFoldersAndLinksFromHierarchy(
+            organizeService,
+            folderHierarchy
+          );
+        } catch (error) {
+          logger.warn(
+            'Failed to create notion markdown zip folder structure:',
+            error
+          );
+        }
+      }
+
+      return {
+        docIds,
         rootFolderId,
       };
     },
