@@ -43,6 +43,13 @@ import {
   getSelectedModelsCommand,
   getTextSelectionCommand,
 } from '@blocksuite/affine-shared/commands';
+import {
+  canEncryptBlock,
+  encryptBlockWithPassword,
+  isBlockEncrypted,
+  isBlockLocallyUnlocked,
+  lockBlockWithEncryptedEdits,
+} from '@blocksuite/affine-shared/encryption';
 import type {
   ToolbarAction,
   ToolbarActionGenerator,
@@ -52,6 +59,7 @@ import type {
 import {
   ActionPlacement,
   blockCommentToolbarButton,
+  NotificationProvider,
 } from '@blocksuite/affine-shared/services';
 import { getMostCommonValue } from '@blocksuite/affine-shared/utils';
 import { tableViewMeta } from '@blocksuite/data-view/view-presets';
@@ -61,6 +69,7 @@ import {
   DeleteIcon,
   DuplicateIcon,
   LinkedPageIcon,
+  LockIcon,
 } from '@blocksuite/icons/lit';
 import {
   type BlockComponent,
@@ -420,6 +429,153 @@ export const builtinToolbarConfig = {
               })
               .pipe(duplicateSelectedModelsCommand)
               .run();
+          },
+        },
+        {
+          id: 'encrypt',
+          label: 'Encrypt',
+          icon: LockIcon(),
+          when({ chain }) {
+            const [ok, { selectedModels = [] }] = chain
+              .tryAll(chain => [
+                chain.pipe(getTextSelectionCommand),
+                chain.pipe(getBlockSelectionsCommand),
+                chain.pipe(getImageSelectionsCommand),
+              ])
+              .pipe(getSelectedModelsCommand, {
+                types: ['text', 'block', 'image'],
+                mode: 'highest',
+              })
+              .run();
+
+            return ok && selectedModels.some(canEncryptBlock);
+          },
+          run({ chain, host, std, store }) {
+            (async () => {
+              const [ok, { selectedModels = [] }] = chain
+                .tryAll(chain => [
+                  chain.pipe(getTextSelectionCommand),
+                  chain.pipe(getBlockSelectionsCommand),
+                  chain.pipe(getImageSelectionsCommand),
+                ])
+                .pipe(getSelectedModelsCommand, {
+                  types: ['text', 'block', 'image'],
+                  mode: 'highest',
+                })
+                .run();
+
+              if (!ok || selectedModels.length === 0) return;
+
+              const notification = std.getOptional(NotificationProvider);
+              const password = await notification?.prompt({
+                title: 'Encrypt block',
+                message:
+                  'Use a block password. This is not your account password and will not be stored.',
+                placeholder: 'Password',
+                confirmText: 'Encrypt',
+              });
+
+              if (!password) return;
+
+              const targets = selectedModels.filter(canEncryptBlock);
+
+              if (targets.length === 0) {
+                toast(host, 'Selected blocks cannot be encrypted');
+                return;
+              }
+
+              const results = await Promise.allSettled(
+                targets.map(model =>
+                  encryptBlockWithPassword(store, model, password)
+                )
+              );
+              const failed = results.filter(
+                result => result.status === 'rejected'
+              );
+              failed.forEach(result => {
+                console.error(result.reason);
+              });
+
+              const succeeded = results.length - failed.length;
+              if (failed.length === 0) {
+                toast(host, 'Encrypted');
+              } else if (succeeded === 0) {
+                toast(host, 'Encryption failed');
+              } else {
+                toast(
+                  host,
+                  `Encrypted ${succeeded} blocks, ${failed.length} failed`
+                );
+              }
+            })().catch(error => {
+              console.error(error);
+              toast(host, 'Encryption failed');
+            });
+          },
+        },
+        {
+          id: 'lock-encrypted',
+          label: 'Lock',
+          icon: LockIcon(),
+          when({ chain }) {
+            const [ok, { selectedModels = [] }] = chain
+              .tryAll(chain => [
+                chain.pipe(getTextSelectionCommand),
+                chain.pipe(getBlockSelectionsCommand),
+                chain.pipe(getImageSelectionsCommand),
+              ])
+              .pipe(getSelectedModelsCommand, {
+                types: ['text', 'block', 'image'],
+                mode: 'highest',
+              })
+              .run();
+
+            return (
+              ok &&
+              selectedModels.some(
+                model =>
+                  isBlockEncrypted(model) && isBlockLocallyUnlocked(model)
+              )
+            );
+          },
+          run({ chain, host, store }) {
+            const [ok, { selectedModels = [] }] = chain
+              .tryAll(chain => [
+                chain.pipe(getTextSelectionCommand),
+                chain.pipe(getBlockSelectionsCommand),
+                chain.pipe(getImageSelectionsCommand),
+              ])
+              .pipe(getSelectedModelsCommand, {
+                types: ['text', 'block', 'image'],
+                mode: 'highest',
+              })
+              .run();
+
+            if (!ok || selectedModels.length === 0) return;
+
+            const targets = selectedModels.filter(
+              model => isBlockEncrypted(model) && isBlockLocallyUnlocked(model)
+            );
+
+            void Promise.allSettled(
+              targets.map(model => lockBlockWithEncryptedEdits(store, model))
+            )
+              .then(results => {
+                const failed = results.filter(
+                  result => result.status === 'rejected'
+                );
+                failed.forEach(result => {
+                  console.error(result.reason);
+                });
+
+                if (failed.length > 0) {
+                  toast(host, 'Some encrypted blocks failed to lock');
+                }
+              })
+              .catch(error => {
+                console.error(error);
+                toast(host, 'Some encrypted blocks failed to lock');
+              });
           },
         },
       ],
